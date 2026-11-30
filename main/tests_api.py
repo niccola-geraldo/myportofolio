@@ -4,6 +4,7 @@ from decimal import Decimal
 from django.contrib.auth.models import Group, User
 from django.urls import reverse
 from rest_framework import status
+from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient, APITestCase
 
 from main.models import Education, Project
@@ -45,14 +46,37 @@ class ProjectAPITest(APITestCase):
         self.assertEqual(self.client.get(url).status_code, status.HTTP_404_NOT_FOUND)
 
     def test_guest_and_visitor_cannot_write(self):
-        for user in (None, self.visitor):
+        for user, expected_status in (
+            (None, status.HTTP_401_UNAUTHORIZED),
+            (self.visitor, status.HTTP_403_FORBIDDEN),
+        ):
             self.client.force_authenticate(user=user)
-            self.assertEqual(self.client.post(self.list_url, self.payload, format="json").status_code, 403)
-            self.assertEqual(self.client.patch(self.detail_url, {"title": "Changed"}, format="json").status_code, 403)
-            self.assertEqual(self.client.delete(self.detail_url).status_code, 403)
+            self.assertEqual(self.client.post(self.list_url, self.payload, format="json").status_code, expected_status)
+            self.assertEqual(self.client.patch(self.detail_url, {"title": "Changed"}, format="json").status_code, expected_status)
+            self.assertEqual(self.client.delete(self.detail_url).status_code, expected_status)
         self.assertEqual(Project.objects.count(), 1)
         self.project.refresh_from_db()
         self.assertEqual(self.project.title, "Portfolio")
+
+    def test_token_login_create_and_logout(self):
+        token_url = reverse("api:api_token_auth")
+        logout_url = reverse("api:api_logout")
+        response = self.client.post(
+            token_url, {"username": "owner", "password": "test-password"}, format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        token = response.data["token"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token}")
+
+        response = self.client.post(self.list_url, self.payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(Project.objects.filter(pk=response.data["id"]).exists())
+
+        response = self.client.post(logout_url)
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertEqual(response.content, b"")
+        response = self.client.post(self.list_url, self.payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
     def test_owner_can_create(self):
         self.client.force_authenticate(user=self.owner)
@@ -225,11 +249,15 @@ class EducationAPITest(APITestCase):
 
     def test_anonymous_and_regular_users_cannot_write_records(self):
         original = list(Education.objects.values())
-        for user in (None, self.visitor):
+        for user, create_status in (
+            (None, status.HTTP_401_UNAUTHORIZED),
+            (self.visitor, status.HTTP_403_FORBIDDEN),
+        ):
             with self.subTest(user=user):
                 self.client.force_authenticate(user=user)
+                response = self.client.post(self.list_url, self.payload, format="json")
+                self.assertEqual(response.status_code, create_status)
                 responses = (
-                    self.client.post(self.list_url, self.payload, format="json"),
                     self.client.put(self.detail_url, self.payload, format="json"),
                     self.client.patch(self.detail_url, {"major": "Baru"}, format="json"),
                     self.client.delete(self.detail_url),
@@ -237,6 +265,54 @@ class EducationAPITest(APITestCase):
                 for response in responses:
                     self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
                 self.assertEqual(list(Education.objects.values()), original)
+
+    def test_owner_token_can_create_until_revoked(self):
+        response = self.client.post(
+            reverse("api:api_token_auth"),
+            {"username": self.owner.username, "password": "test-password"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        token = response.data["token"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token}")
+
+        response = self.client.post(self.list_url, self.payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        record = Education.objects.get(pk=response.data["id"])
+        self.assertEqual(record.institution, self.payload["institution"])
+
+        response = self.client.post(reverse("api:api_logout"))
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        response = self.client.post(self.list_url, self.payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(response.headers["WWW-Authenticate"], "Token")
+        self.assertEqual(Education.objects.count(), 2)
+
+    def test_visitor_and_editor_tokens_cannot_create(self):
+        for user in (self.visitor, self.editor):
+            with self.subTest(user=user):
+                token = Token.objects.create(user=user)
+                self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+                response = self.client.post(self.list_url, self.payload, format="json")
+                self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(Education.objects.count(), 1)
+
+    def test_session_create_requires_csrf_token(self):
+        client = APIClient(enforce_csrf_checks=True)
+        self.assertTrue(client.login(username=self.owner.username, password="test-password"))
+
+        response = client.post(self.list_url, self.payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(Education.objects.count(), 1)
+
+        page = client.get(reverse("main:show_education"))
+        self.assertEqual(page.status_code, status.HTTP_200_OK)
+        token = client.cookies["csrftoken"].value
+        response = client.post(
+            self.list_url, self.payload, format="json", HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(Education.objects.filter(pk=response.data["id"]).exists())
 
     def test_editor_can_patch_and_put_but_cannot_create_or_delete(self):
         self.client.force_authenticate(user=self.editor)

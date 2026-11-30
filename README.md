@@ -48,6 +48,13 @@ Website portofolio pribadi dengan Django. Menampilkan profil dan bio, section Sk
 
 Editor dapat mengubah Projects, Experience, dan Education, tetapi hanya superuser yang dapat menambah atau menghapus data.
 
+## API Edukasi untuk Flutter
+
+- `GET /api/v1/education/` dan `GET /api/v1/education/<uuid>/` dapat diakses tanpa login.
+- Untuk menambah entri dari Flutter, login sebagai superuser melalui `POST /api/v1/auth/token/`, lalu kirim `POST /api/v1/education/` dengan header `Authorization: Token <key>`.
+- Token yang tidak valid atau telah dicabut menghasilkan `401`. Pengguna yang sudah login tetapi tidak memiliki izin menambah entri menerima `403`.
+- Formulir di situs Django tetap memakai sesi browser dan token CSRF.
+
 ## Refleksi
 ### Tugas 1
 
